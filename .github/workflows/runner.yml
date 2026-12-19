@@ -1,0 +1,81 @@
+# Builds the factory runner image (runner/Dockerfile) and pushes it to GHCR.
+#
+# Runs on a GitHub-hosted runner on purpose: the image is what the cluster runners start
+# from, so it cannot be built by them. The only action is actions/checkout, pinned by commit;
+# Docker and buildx are on the hosted runner, and the only credential is the job's own token.
+#
+# Tag: <runner version>-<run number>, for example 2.339.1-7. The cluster pins the digest, not
+# the tag, so a tag is only a readable name.
+name: runner
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - runner/**
+      - .github/workflows/runner.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: runner
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: ghcr.io/33digitalorg/factory-runner
+      TRIVY: ghcr.io/aquasecurity/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Name the tag
+        id: tag
+        run: |
+          base=$(sed -n 's/^ARG RUNNER_VERSION=//p' runner/Dockerfile)
+          echo "tag=${base}-${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
+
+      - name: Log in to GHCR
+        env:
+          TOKEN: ${{ github.token }}
+        run: echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+
+      # The default driver cannot attach provenance or an SBOM to a pushed image.
+      - name: Create the builder
+        run: docker buildx create --name factory --driver docker-container --use
+
+      - name: Build and push
+        run: |
+          docker buildx build runner \
+            --platform linux/amd64 \
+            --provenance=mode=max --sbom=true \
+            --tag "${IMAGE}:${{ steps.tag.outputs.tag }}" \
+            --metadata-file /tmp/build.json \
+            --push
+          digest=$(jq -r '."containerimage.digest"' /tmp/build.json)
+          {
+            echo "### Runner image"
+            echo
+            echo "\`${IMAGE}:${{ steps.tag.outputs.tag }}@${digest}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "digest=${digest}"
+
+      # Report only for now: it lists what is fixable, it does not block the image yet.
+      - name: Scan the image
+        env:
+          TRIVY_USERNAME: ${{ github.actor }}
+          TRIVY_PASSWORD: ${{ github.token }}
+        run: |
+          docker run --rm -e TRIVY_USERNAME -e TRIVY_PASSWORD "$TRIVY" \
+            image --severity HIGH,CRITICAL --ignore-unfixed --exit-code 0 \
+            "${IMAGE}:${{ steps.tag.outputs.tag }}"
