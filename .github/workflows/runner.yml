@@ -4,6 +4,8 @@
 # from, so it cannot be built by them. The only action is actions/checkout, pinned by commit;
 # Docker and buildx are on the hosted runner, and the only credential is the job's own token.
 #
+# A pull request builds the image and tries it, and pushes nothing.
+#
 # Tag: <runner version>-<run number>, for example 2.339.1-7. The cluster pins the digest, not
 # the tag, so a tag is only a readable name.
 name: runner
@@ -14,13 +16,17 @@ on:
     paths:
       - runner/**
       - .github/workflows/runner.yml
+  pull_request:
+    paths:
+      - runner/**
+      - .github/workflows/runner.yml
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: runner
+  group: runner-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -46,6 +52,7 @@ jobs:
           echo "tag=${base}-${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
 
       - name: Log in to GHCR
+        if: github.event_name != 'pull_request'
         env:
           TOKEN: ${{ github.token }}
         run: echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
@@ -54,7 +61,18 @@ jobs:
       - name: Create the builder
         run: docker buildx create --name factory --driver docker-container --use
 
-      - name: Build and push
+      # Loaded into the local daemon first, so that an image that cannot run Chromium is never pushed.
+      - name: Build
+        run: docker buildx build runner --platform linux/amd64 --tag runner:test --load
+
+      - name: Try Chromium
+        run: |
+          version=$(sed -n 's/^FROM .*playwright:v\([0-9.]*\)-noble@.*/\1/p' runner/Dockerfile)
+          docker run --rm -v "$PWD/runner/test-chromium.sh:/test.sh:ro" runner:test bash /test.sh "$version"
+          docker image inspect runner:test --format 'Size on disk: {{.Size}} bytes'
+
+      - name: Push
+        if: github.event_name != 'pull_request'
         run: |
           docker buildx build runner \
             --platform linux/amd64 \
@@ -72,6 +90,7 @@ jobs:
 
       # Report only for now: it lists what is fixable, it does not block the image yet.
       - name: Scan the image
+        if: github.event_name != 'pull_request'
         env:
           TRIVY_USERNAME: ${{ github.actor }}
           TRIVY_PASSWORD: ${{ github.token }}
