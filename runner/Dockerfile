@@ -1,4 +1,4 @@
-# syntax=docker/dockerfile:1.7
+# syntax=docker/dockerfile:1.29
 #
 # Runner image of the 33Digital software factory: the plain GitHub Actions runner plus the
 # tools a build needs, with no Docker daemon in it.
